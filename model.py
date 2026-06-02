@@ -1,332 +1,255 @@
-"""
-YOLOv8s with Distance Head + Polygon Heads
-
-Architecture:
-  - Standard YOLOv8s backbone + neck (P3/P4/P5 feature maps)
-  - Detection head  (cls + box, standard)
-  - Distance head   (1 value per anchor, fed from neck outputs)
-  - Polygon heads   (3 heads × (B, N, 24) output, fed from box-head conv2)
-"""
-
+import argparse
 import math
+import os
+import time
+import yaml
+from pathlib import Path
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from typing import List, Tuple, Optional
+from torch.utils.data import DataLoader
+from torch.cuda.amp import GradScaler, autocast
+
+from model   import YOLOv8CustomModel
+from loss    import CombinedLoss
+from dataset import build_datasets, collate_fn, PIXEL_STRIDES
 
 
 # ---------------------------------------------------------------------------
-# Primitive blocks
+# LR schedule: linear warmup + cosine decay (YOLOv8 style)
 # ---------------------------------------------------------------------------
 
-class ConvBN(nn.Module):
-    """Conv2d + BatchNorm2d + SiLU (default) activation."""
+def build_scheduler(optimizer, cfg, num_batches_per_epoch):
+    warmup_epochs = cfg.get("warmup_epochs", 3)
+    total_epochs  = cfg["epochs"]
+    lrf           = cfg.get("lrf", 0.01)   # final lr factor
 
-    def __init__(self, in_c: int, out_c: int, k: int = 1, s: int = 1,
-                 p: int = -1, act: bool = True):
-        super().__init__()
-        pad = p if p >= 0 else k // 2
-        self.conv = nn.Conv2d(in_c, out_c, k, s, pad, bias=False)
-        self.bn   = nn.BatchNorm2d(out_c, eps=1e-3, momentum=0.03)
-        self.act  = nn.SiLU(inplace=True) if act else nn.Identity()
+    warmup_iters  = warmup_epochs * num_batches_per_epoch
+    total_iters   = total_epochs  * num_batches_per_epoch
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.act(self.bn(self.conv(x)))
+    def lr_lambda(it):
+        if it &lt; warmup_iters:
+            return (it + 1) / warmup_iters
+        t = (it - warmup_iters) / max(total_iters - warmup_iters, 1)
+        return lrf + 0.5 * (1 - lrf) * (1 + math.cos(math.pi * t))
 
-
-class Bottleneck(nn.Module):
-    def __init__(self, c: int, shortcut: bool = True, e: float = 0.5):
-        super().__init__()
-        h = int(c * e)
-        self.cv1 = ConvBN(c, h, 3)
-        self.cv2 = ConvBN(h, c, 3)
-        self.add = shortcut
-
-    def forward(self, x):
-        return x + self.cv2(self.cv1(x)) if self.add else self.cv2(self.cv1(x))
-
-
-class C2f(nn.Module):
-    """CSP Bottleneck with 2 convolutions (YOLOv8 C2f)."""
-
-    def __init__(self, in_c: int, out_c: int, n: int = 1, shortcut: bool = False, e: float = 0.5):
-        super().__init__()
-        h = int(out_c * e)
-        self.cv1 = ConvBN(in_c, 2 * h, 1)
-        self.cv2 = ConvBN((2 + n) * h, out_c, 1)
-        self.m   = nn.ModuleList(Bottleneck(h, shortcut) for _ in range(n))
-
-    def forward(self, x):
-        y = list(self.cv1(x).split(self.cv1.conv.out_channels // 2, 1))
-        y.extend(m(y[-1]) for m in self.m)
-        return self.cv2(torch.cat(y, 1))
-
-
-class SPPF(nn.Module):
-    def __init__(self, in_c: int, out_c: int, k: int = 5):
-        super().__init__()
-        h = in_c // 2
-        self.cv1 = ConvBN(in_c, h, 1)
-        self.cv2 = ConvBN(h * 4, out_c, 1)
-        self.m   = nn.MaxPool2d(k, 1, k // 2)
-
-    def forward(self, x):
-        x = self.cv1(x)
-        y1 = self.m(x)
-        y2 = self.m(y1)
-        return self.cv2(torch.cat([x, y1, y2, self.m(y2)], 1))
-
-
-class DFL(nn.Module):
-    """Distribution Focal Loss conv layer."""
-
-    def __init__(self, c: int = 16):
-        super().__init__()
-        self.c = c
-        self.conv = nn.Conv2d(c, 1, 1, bias=False)
-        x = torch.arange(c, dtype=torch.float32)
-        self.conv.weight.data[:] = nn.Parameter(x.view(1, c, 1, 1))
-        self.conv.weight.requires_grad = False
-
-    def forward(self, x):
-        b, _, a = x.shape
-        return self.conv(x.view(b, 4, self.c, a).transpose(2, 1).softmax(1)).view(b, 4, a)
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
 # ---------------------------------------------------------------------------
-# Backbone  (YOLOv8s scale: width=0.50, depth=0.33)
+# Prepare per-stride polygon targets from collated batch
 # ---------------------------------------------------------------------------
 
-class YOLOv8Backbone(nn.Module):
-    def __init__(self, w: float = 0.50, d: float = 0.33):
-        super().__init__()
-        def c(base): return max(round(base * w), 1)
-        def n(base): return max(round(base * d), 1)
-
-        self.p1 = ConvBN(3,    c(64),  3, 2)          # stride 2  → /2
-        self.p2 = nn.Sequential(
-            ConvBN(c(64),  c(128), 3, 2),              # /4
-            C2f(c(128), c(128), n(3), shortcut=True),
-        )
-        self.p3 = nn.Sequential(
-            ConvBN(c(128), c(256), 3, 2),              # /8
-            C2f(c(256), c(256), n(6), shortcut=True),
-        )
-        self.p4 = nn.Sequential(
-            ConvBN(c(256), c(512), 3, 2),              # /16
-            C2f(c(512), c(512), n(6), shortcut=True),
-        )
-        self.p5 = nn.Sequential(
-            ConvBN(c(512), c(512), 3, 2),              # /32
-            C2f(c(512), c(512), n(3), shortcut=True),
-            SPPF(c(512), c(512)),
-        )
-
-    def forward(self, x):
-        x  = self.p1(x)
-        p2 = self.p2(x)
-        p3 = self.p3(p2)
-        p4 = self.p4(p3)
-        p5 = self.p5(p4)
-        return p3, p4, p5
-
-
-# ---------------------------------------------------------------------------
-# Neck  (PAN-FPN, YOLOv8s)
-# ---------------------------------------------------------------------------
-
-class YOLOv8Neck(nn.Module):
-    def __init__(self, w: float = 0.50, d: float = 0.33):
-        super().__init__()
-        def c(base): return max(round(base * w), 1)
-        def n(base): return max(round(base * d), 1)
-
-        # top-down
-        self.up        = nn.Upsample(scale_factor=2, mode="nearest")
-        self.n3_c2f    = C2f(c(512) + c(256), c(256), n(3))
-        self.n4_c2f    = C2f(c(256) + c(128), c(128), n(3))
-        # bottom-up
-        self.n5_conv   = ConvBN(c(128), c(128), 3, 2)
-        self.n5_c2f    = C2f(c(128) + c(256), c(256), n(3))
-        self.n6_conv   = ConvBN(c(256), c(256), 3, 2)
-        self.n6_c2f    = C2f(c(256) + c(512), c(512), n(3))
-
-        self.out_channels = [c(128), c(256), c(512)]
-
-    def forward(self, p3, p4, p5):
-        # top-down
-        n3 = self.n3_c2f(torch.cat([self.up(p5), p4], 1))
-        n4 = self.n4_c2f(torch.cat([self.up(n3), p3], 1))
-        # bottom-up
-        n5 = self.n5_c2f(torch.cat([self.n5_conv(n4), n3], 1))
-        n6 = self.n6_c2f(torch.cat([self.n6_conv(n5), p5], 1))
-        return n4, n5, n6          # strides: 8, 16, 32
-
-
-# ---------------------------------------------------------------------------
-# Detection Head (standard YOLOv8 decoupled head)
-# ---------------------------------------------------------------------------
-
-class DetectHead(nn.Module):
+def select_poly_targets_for_stride(batch, stride_idx):
     """
-    Standard YOLOv8 decoupled head.
-    Returns raw tensors; decoding is done in post-processing.
-    box_conv2_outputs: list of 3 tensors — fed to polygon heads.
+    The collated batch stores poly targets for all 3 strides.
+    This returns the (B, max_det, *) slice for one stride index.
     """
+    return {
+        "gt_labels":       batch["gt_labels"],
+        "gt_bboxes":       batch["gt_bboxes"],
+        "mask_gt":         batch["mask_gt"],
+        "gt_log_dist":     batch["gt_log_dist"],
+        # index stride dimension (dim=1 in the (B,3,D,*) tensors)
+        "gt_poly_origins": batch["gt_poly_origins"][:, stride_idx],
+        "gt_poly_dist":    batch["gt_poly_dist"]   [:, stride_idx],
+        "gt_poly_frac":    batch["gt_poly_frac"]   [:, stride_idx],
+        "gt_poly_conf":    batch["gt_poly_conf"]   [:, stride_idx],
+    }
 
-    def __init__(self, nc: int, ch: Tuple[int, ...], reg_max: int = 16):
-        super().__init__()
-        self.nc      = nc
-        self.reg_max = reg_max
-        self.no      = nc + 4 * reg_max        # outputs per anchor
-        self.dfl     = DFL(reg_max)
 
-        c2 = max(16, ch[0] // 4, reg_max * 4)
-        c3 = max(ch[0], min(nc, 100))
+def merge_poly_targets(batch):
+    """
+    CombinedLoss needs one set of GT polygon tensors (B, max_det, 24).
+    We pick the stride-0 (stride=8) targets for the assigner, since the
+    assigner maps anchors to GTs and then loss.py uses gt_idx to gather
+    the right per-object targets regardless of scale.
 
-        # box branch  (2 ConvBN layers per scale)
-        self.box_cv1 = nn.ModuleList(ConvBN(x, c2, 3) for x in ch)
-        self.box_cv2 = nn.ModuleList(ConvBN(c2, c2, 3) for x in ch)
-        self.box_out = nn.ModuleList(nn.Conv2d(c2, 4 * reg_max, 1) for _ in ch)
-
-        # cls branch
-        self.cls_cv1 = nn.ModuleList(ConvBN(x, c3, 3) for x in ch)
-        self.cls_cv2 = nn.ModuleList(ConvBN(c3, c3, 3) for _ in ch)
-        self.cls_out = nn.ModuleList(nn.Conv2d(c3, nc, 1) for _ in ch)
-
-    def forward(self, feats: List[torch.Tensor]):
-        """
-        Returns:
-            preds        list[Tensor]  each (B, no, H, W)
-            box_cv2_out  list[Tensor]  each (B, c2, H, W)  ← for polygon heads
-        """
-        box_cv2_out = []
-        preds       = []
-
-        for i, x in enumerate(feats):
-            bx = self.box_cv1[i](x)
-            bx = self.box_cv2[i](bx)
-            box_cv2_out.append(bx)
-
-            cx = self.cls_cv1[i](x)
-            cx = self.cls_cv2[i](cx)
-
-            pred = torch.cat([self.box_out[i](bx), self.cls_out[i](cx)], 1)
-            preds.append(pred)
-
-        return preds, box_cv2_out
+    For the multi-scale case the loss code must select the appropriate
+    stride slice per anchor. Here we pass all strides stacked on dim=1
+    and let CombinedLoss index by stride level via gt_idx.
+    """
+    return {
+        "gt_labels":       batch["gt_labels"],
+        "gt_bboxes":       batch["gt_bboxes"],
+        "mask_gt":         batch["mask_gt"],
+        "gt_log_dist":     batch["gt_log_dist"],
+        "gt_poly_origins": batch["gt_poly_origins"],  # (B,3,D,2)
+        "gt_poly_dist":    batch["gt_poly_dist"],     # (B,3,D,24)
+        "gt_poly_frac":    batch["gt_poly_frac"],     # (B,3,D,24)
+        "gt_poly_conf":    batch["gt_poly_conf"],     # (B,3,D,24)
+    }
 
 
 # ---------------------------------------------------------------------------
-# Distance Head
+# Training entry point
 # ---------------------------------------------------------------------------
 
-class DistanceHead(nn.Module):
-    """
-    Two ConvBN layers (one per scale fused together) → 1 distance per anchor.
-    Input:  3 neck feature maps  (B, C_i, H_i, W_i)
-    Output: list of 3 Tensors  (B, 1, H_i, W_i)
-    """
+def train(cfg: dict):
+    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+    save_dir = Path(cfg.get("save_dir", "runs/train"))
+    save_dir.mkdir(parents=True, exist_ok=True)
 
-    def __init__(self, ch: Tuple[int, ...], hidden: int = 64):
-        super().__init__()
-        self.cv1 = nn.ModuleList(ConvBN(c, hidden, 3) for c in ch)
-        self.cv2 = nn.ModuleList(ConvBN(hidden, 1, 1, act=False) for _ in ch)
+    # ── datasets &amp; loaders ──────────────────────────────────────────────────
+    train_ds = build_datasets(cfg, split="train")
+    val_ds   = build_datasets({
+        "poly_img_dir":   cfg.get("val_poly_img_dir",   cfg["poly_img_dir"]),
+        "poly_label_dir": cfg.get("val_poly_label_dir", cfg["poly_label_dir"]),
+        "dist_img_dir":   cfg.get("val_dist_img_dir",   cfg["dist_img_dir"]),
+        "dist_label_dir": cfg.get("val_dist_label_dir", cfg["dist_label_dir"]),
+        "img_size":       cfg.get("img_size", 640),
+    }, split="val")
 
-    def forward(self, feats: List[torch.Tensor]) -> List[torch.Tensor]:
-        return [self.cv2[i](self.cv1[i](f)) for i, f in enumerate(feats)]
+    train_loader = DataLoader(
+        train_ds,
+        batch_size  = cfg.get("batch_size", 16),
+        shuffle     = True,
+        num_workers = cfg.get("num_workers", 4),
+        pin_memory  = True,
+        collate_fn  = collate_fn,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size  = cfg.get("batch_size", 16),
+        shuffle     = False,
+        num_workers = cfg.get("num_workers", 4),
+        pin_memory  = True,
+        collate_fn  = collate_fn,
+    )
+
+    # ── model ────────────────────────────────────────────────────────────────
+    model = YOLOv8CustomModel(
+        nc         = cfg["nc"],
+        num_points = 12,
+        reg_max    = cfg.get("reg_max", 16),
+        w          = cfg.get("width_mult", 0.50),
+        d          = cfg.get("depth_mult", 0.33),
+    ).to(device)
+
+    if cfg.get("pretrained"):
+        model.load_yolov8s_weights(cfg["pretrained"])
+
+    # ── loss ─────────────────────────────────────────────────────────────────
+    criterion = CombinedLoss(
+        model,
+        strides          = cfg.get("strides", [8, 16, 32]),
+        img_size         = cfg.get("img_size", 640),
+        lambda_box       = cfg.get("lambda_box",        7.5),
+        lambda_cls       = cfg.get("lambda_cls",        0.5),
+        lambda_dfl       = cfg.get("lambda_dfl",        1.5),
+        lambda_dist      = cfg.get("lambda_dist",       1.0),
+        lambda_poly_dist = cfg.get("lambda_poly_dist",  1.0),
+        lambda_poly_angle= cfg.get("lambda_poly_angle", 1.0),
+        lambda_poly_conf = cfg.get("lambda_poly_conf",  1.0),
+    ).to(device)
+
+    # ── optimiser ────────────────────────────────────────────────────────────
+    # Separate weight-decay groups (no decay on BN / bias)
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim &lt; 2 or "bn" in name or "bias" in name:
+            no_decay.append(p)
+        else:
+            decay.append(p)
+
+    optimizer = torch.optim.AdamW([
+        {"params": decay,    "weight_decay": cfg.get("weight_decay", 5e-4)},
+        {"params": no_decay, "weight_decay": 0.0},
+    ], lr=cfg.get("lr0", 1e-3))
+
+    scheduler = build_scheduler(optimizer, cfg, len(train_loader))
+    scaler    = GradScaler(enabled=cfg.get("amp", True))
+
+    # ── training loop ────────────────────────────────────────────────────────
+    best_val_loss = float("inf")
+
+    for epoch in range(cfg["epochs"]):
+        model.train()
+        epoch_losses = {}
+        t0 = time.time()
+
+        for batch in train_loader:
+            images  = batch["image"].to(device, non_blocking=True)
+            targets = {k: v.to(device, non_blocking=True)
+                       for k, v in batch.items() if k != "image"}
+
+            optimizer.zero_grad()
+
+            with autocast(enabled=cfg.get("amp", True)):
+                det_preds, dist_preds, poly_preds = model(images)
+                loss, loss_dict = criterion(
+                    det_preds, dist_preds, poly_preds, targets)
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
+
+            for k, v in loss_dict.items():
+                epoch_losses[k] = epoch_losses.get(k, 0.0) + v
+
+        # ── epoch summary ────────────────────────────────────────────────────
+        n = len(train_loader)
+        lr_now = optimizer.param_groups[0]["lr"]
+        print(f"Epoch {epoch+1}/{cfg['epochs']}  "
+              f"lr={lr_now:.6f}  "
+              f"time={time.time()-t0:.1f}s  " +
+              "  ".join(f"{k}={v/n:.4f}" for k, v in epoch_losses.items()))
+
+        # ── validation ───────────────────────────────────────────────────────
+        val_loss = evaluate(model, criterion, val_loader, device,
+                             cfg.get("amp", True))
+        print(f"  val_loss={val_loss:.4f}")
+
+        # ── checkpoint ───────────────────────────────────────────────────────
+        ckpt = {
+            "epoch":      epoch + 1,
+            "model":      model.state_dict(),
+            "optimizer":  optimizer.state_dict(),
+            "val_loss":   val_loss,
+            "cfg":        cfg,
+        }
+        torch.save(ckpt, save_dir / "last.pt")
+        if val_loss &lt; best_val_loss:
+            best_val_loss = val_loss
+            torch.save(ckpt, save_dir / "best.pt")
+            print(f"  ✓ best model saved (val_loss={best_val_loss:.4f})")
 
 
 # ---------------------------------------------------------------------------
-# Polygon Head
+# Validation loop
 # ---------------------------------------------------------------------------
 
-class PolygonHead(nn.Module):
-    """
-    Takes one scale's box_cv2 output → (B, N_anchors, 24).
-    The 24 values represent 12 (x, y) polygon vertices (relative offsets).
-    """
-
-    def __init__(self, in_c: int, num_points: int = 12):
-        super().__init__()
-        self.num_points = num_points
-        self.out = nn.Conv2d(in_c, num_points * 2, 1)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, C, H, W)
-        B, _, H, W = x.shape
-        out = self.out(x)                         # (B, 24, H, W)
-        out = out.permute(0, 2, 3, 1)             # (B, H, W, 24)
-        return out.reshape(B, H * W, 24)          # (B, N, 24)
+@torch.no_grad()
+def evaluate(model, criterion, loader, device, amp=True):
+    model.eval()
+    total, n = 0.0, 0
+    for batch in loader:
+        images  = batch["image"].to(device, non_blocking=True)
+        targets = {k: v.to(device, non_blocking=True)
+                   for k, v in batch.items() if k != "image"}
+        with autocast(enabled=amp):
+            det_preds, dist_preds, poly_preds = model(images)
+            loss, _ = criterion(det_preds, dist_preds, poly_preds, targets)
+        total += loss.item()
+        n     += 1
+    return total / max(n, 1)
 
 
 # ---------------------------------------------------------------------------
-# Full model
+# CLI
 # ---------------------------------------------------------------------------
 
-class YOLOv8CustomModel(nn.Module):
-    """
-    YOLOv8s + distance head + polygon heads.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="config.yaml")
+    args = parser.parse_args()
 
-    Args:
-        nc:          number of classes
-        num_points:  polygon vertices (default 12 → 24 coords)
-        reg_max:     DFL bins
-        w, d:        width / depth multipliers (0.50 / 0.33 for YOLOv8s)
-    """
+    with open(args.config) as f:
+        cfg = yaml.safe_load(f)
 
-    def __init__(self, nc: int = 80, num_points: int = 12,
-                 reg_max: int = 16, w: float = 0.50, d: float = 0.33):
-        super().__init__()
-        self.nc         = nc
-        self.num_points = num_points
-        self.reg_max    = reg_max
-
-        self.backbone = YOLOv8Backbone(w, d)
-        self.neck     = YOLOv8Neck(w, d)
-
-        neck_ch = tuple(self.neck.out_channels)       # (c128, c256, c512)
-        self.detect_head  = DetectHead(nc, neck_ch, reg_max)
-        self.dist_head    = DistanceHead(neck_ch)
-
-        # polygon head needs to know the c2 dim used inside DetectHead
-        c2 = max(16, neck_ch[0] // 4, reg_max * 4)
-        self.poly_heads = nn.ModuleList(
-            PolygonHead(c2, num_points) for _ in neck_ch
-        )
-
-        self._initialize_biases()
-
-    # ------------------------------------------------------------------
-    def _initialize_biases(self):
-        for head, s in zip(self.detect_head.cls_out, [8, 16, 32]):
-            head.bias.data[:] = math.log(5 / (self.nc * (640 / s) ** 2))
-        for head in self.detect_head.box_out:
-            head.bias.data[:] = 1.0
-
-    # ------------------------------------------------------------------
-    def forward(self, x: torch.Tensor):
-        """
-        Returns:
-            det_preds   list[3] of (B, nc+4*reg_max, H, W)
-            dist_preds  list[3] of (B, 1, H, W)
-            poly_preds  list[3] of (B, N, 24)
-        """
-        p3, p4, p5 = self.backbone(x)
-        n4, n5, n6 = self.neck(p3, p4, p5)
-
-        feats = [n4, n5, n6]
-        det_preds, box_cv2_out = self.detect_head(feats)
-        dist_preds = self.dist_head(feats)
-        poly_preds = [self.poly_heads[i](box_cv2_out[i]) for i in range(3)]
-
-        return det_preds, dist_preds, poly_preds
-
-    # ------------------------------------------------------------------
-    def load_yolov8s_weights(self, ckpt_path: str, strict: bool = False):
-        """Load official YOLOv8s weights (backbone + neck only)."""
-        state = torch.load(ckpt_path, map_location="cpu")
-        if "model" in state:
-            state = state["model"].float().state_dict()
-        missing, unexpected = self.load_state_dict(state, strict=strict)
-        print(f"Loaded {ckpt_path}  |  missing={len(missing)}  unexpected={len(unexpected)}")
+    train(cfg)
